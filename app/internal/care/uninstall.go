@@ -1,9 +1,11 @@
 package care
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 )
 
 // UninstallOptions controls how much of a CARE install to tear down. Containers,
@@ -15,15 +17,29 @@ type UninstallOptions struct {
 }
 
 // Uninstall tears down the stack. Destructive: `compose down -v` removes the data
-// volumes (all patient data). Best-effort throughout — a failure in one step is
-// logged and the rest still runs, so even a half-finished install can be cleaned up.
+// volumes (all patient data). It REFUSES to run if Docker is unreachable (the
+// volumes couldn't actually be removed, so deleting the kit/config/backups would
+// only orphan the data and hide it) — the caller must start Docker first.
 func (e *Engine) Uninstall(opts UninstallOptions) error {
 	// 1. containers + private network + data volumes. Needs the compose file, so
-	//    do this first, while the kit still exists.
+	//    do this first, while the kit still exists. When there IS a stack to tear
+	//    down, Docker must be up first — otherwise `down -v` no-ops, the patient-
+	//    data volumes survive, and deleting the kit/config/backups would only
+	//    orphan the data while we (falsely) report a clean uninstall.
 	if _, err := os.Stat(filepath.Join(e.Kit, "docker-compose.yml")); err == nil {
+		if !e.DockerCheck().OK {
+			return fmt.Errorf("Docker isn't running — start Docker Desktop first, then uninstall " +
+				"(otherwise the data volumes can't be removed and would be left orphaned on disk)")
+		}
 		e.logln("Removing containers, network, and data volumes...")
 		if err := e.dc("down", "-v", "--remove-orphans"); err != nil {
-			e.logln("  (compose down reported an error — continuing cleanup)")
+			return fmt.Errorf("could not remove the containers/volumes: %w — nothing was deleted; "+
+				"fix the error above and try again", err)
+		}
+		// Verify the data volumes are actually gone before deleting anything else.
+		if left, _ := e.capture("docker", "volume", "ls", "-q", "--filter", "name="+composeProject+"_"); strings.TrimSpace(left) != "" {
+			return fmt.Errorf("some data volumes were not removed (%s) — stopping so your data isn't orphaned",
+				strings.ReplaceAll(strings.TrimSpace(left), "\n", ", "))
 		}
 	}
 

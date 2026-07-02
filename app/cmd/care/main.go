@@ -11,15 +11,29 @@ package main
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 
 	"care-clinic/app/internal/care"
 )
+
+// version is stamped by the release pipeline via -ldflags "-X main.version=...".
+var version = "dev"
+
+// readOnly commands don't mutate the stack, so they skip the cross-process lock
+// (they can run while a long setup/start is in progress).
+var readOnly = map[string]bool{"status": true, "list-backups": true, "version": true}
 
 func main() {
 	if len(os.Args) < 2 {
 		usage()
 		os.Exit(1)
 	}
+	cmd := os.Args[1]
+	if cmd == "version" {
+		fmt.Println("care (CARE Clinic engine) " + version)
+		return
+	}
+
 	kit := os.Getenv("CARE_CLINIC_DIR")
 	if kit == "" {
 		kit, _ = os.Getwd()
@@ -30,40 +44,53 @@ func main() {
 		Log: func(s string) { fmt.Println(s) },
 	}
 
+	// Mutating actions take the machine-wide lock so the CLI can't race the
+	// desktop app / autostart on the same compose project.
+	action := func() error { return dispatch(e, cmd, os.Args[2:]) }
 	var err error
-	switch os.Args[1] {
-	case "setup":
-		err = e.Setup()
-	case "start":
-		err = e.Start()
-	case "stop":
-		err = e.Stop()
-	case "restart":
-		err = e.Restart()
-	case "rebuild-backend":
-		err = e.RebuildBackend()
-	case "rebuild-frontend":
-		err = e.RebuildFrontend()
-	case "status":
-		var out string
-		if out, err = e.Status(); err == nil {
-			fmt.Print(out)
-		}
-	case "backup-now":
-		err = e.BackupNow()
-	case "list-backups":
-		err = listBackups(e)
-	case "restore":
-		err = restore(e, os.Args[2:])
-	case "uninstall":
-		err = uninstall(e, os.Args[2:])
-	default:
-		usage()
-		os.Exit(1)
+	if readOnly[cmd] {
+		err = action()
+	} else {
+		err = e.WithLock(action)
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
+	}
+}
+
+func dispatch(e *care.Engine, cmd string, args []string) error {
+	switch cmd {
+	case "setup":
+		return e.Setup()
+	case "start":
+		return e.Start()
+	case "stop":
+		return e.Stop()
+	case "restart":
+		return e.Restart()
+	case "rebuild-backend":
+		return e.RebuildBackend()
+	case "rebuild-frontend":
+		return e.RebuildFrontend()
+	case "status":
+		out, err := e.Status()
+		if err == nil {
+			fmt.Print(out)
+		}
+		return err
+	case "backup-now":
+		return e.BackupNow()
+	case "list-backups":
+		return listBackups(e)
+	case "restore":
+		return restore(e, args)
+	case "uninstall":
+		return uninstall(e, args)
+	default:
+		usage()
+		os.Exit(1)
+		return nil
 	}
 }
 
@@ -94,8 +121,11 @@ func restore(e *care.Engine, args []string) error {
 	if len(args) >= 2 {
 		files = args[1]
 	} else if backups, err := e.ListBackups(); err == nil {
+		// Match on basename — the operator may tab-complete a full path, while
+		// ListBackups returns bare filenames.
+		want := filepath.Base(dump)
 		for _, b := range backups {
-			if b.DBDump == dump {
+			if b.DBDump == want {
 				files = b.FilesArchive
 			}
 		}

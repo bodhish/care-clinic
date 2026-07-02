@@ -24,13 +24,14 @@ type Backup struct {
 	SizeBytes    int64  `json:"size_bytes"`    // size of the DB dump
 }
 
-// dumpRe pulls the 20060102-150405 timestamp out of care-<ts>.dump and
-// care-manual-<ts>.dump.
-var dumpRe = regexp.MustCompile(`^care-(?:manual-)?(\d{8}-\d{6})\.dump$`)
+// dumpRe pulls the 20060102-150405 timestamp out of daily (care-<ts>), manual
+// (care-manual-<ts>), and automatic pre-restore safety (care-prerestore-<ts>)
+// dumps.
+var dumpRe = regexp.MustCompile(`^care-(?:manual-|prerestore-)?(\d{8}-\d{6})\.dump$`)
 
 // safeName gates filenames coming from the UI/CLI before they reach a shell:
 // only our own backup files — no path separators, no metacharacters.
-var safeName = regexp.MustCompile(`^(?:care-(?:manual-)?\d{8}-\d{6}\.dump|files-\d{8}-\d{6}\.tar\.gz)$`)
+var safeName = regexp.MustCompile(`^(?:care-(?:manual-|prerestore-)?\d{8}-\d{6}\.dump|files-(?:manual-)?\d{8}-\d{6}\.tar\.gz)$`)
 
 // ListBackups returns the restorable points in the backup folder, newest first.
 // Missing folder (nothing backed up yet) is not an error — it returns nil.
@@ -43,17 +44,16 @@ func (e *Engine) ListBackups() ([]Backup, error) {
 		}
 		return nil, err
 	}
-	// index the files-*.tar.gz archives by timestamp so we can pair them to dumps.
+	// index files-<ts>.tar.gz and files-manual-<ts>.tar.gz by timestamp so we can
+	// pair them to dumps of the same timestamp.
+	filesRe := regexp.MustCompile(`^files-(?:manual-)?(\d{8}-\d{6})\.tar\.gz$`)
 	files := map[string]string{}
 	for _, en := range entries {
-		n := en.Name()
-		if ts, ok := strings.CutPrefix(n, "files-"); ok {
-			if ts, ok := strings.CutSuffix(ts, ".tar.gz"); ok {
-				files[ts] = n
-			}
+		if m := filesRe.FindStringSubmatch(en.Name()); m != nil {
+			files[m[1]] = en.Name()
 		}
 	}
-	var out []Backup
+	out := []Backup{} // empty (not nil) so the UI always gets a JSON array
 	for _, en := range entries {
 		m := dumpRe.FindStringSubmatch(en.Name())
 		if m == nil {
@@ -68,11 +68,11 @@ func (e *Engine) ListBackups() ([]Backup, error) {
 		if info, err := en.Info(); err == nil {
 			b.SizeBytes = info.Size()
 		}
-		b.Label = backupLabel(ts, b.Manual, b.FilesArchive != "")
+		b.Label = backupLabel(en.Name(), ts, b.FilesArchive != "")
 		out = append(out, b)
 	}
-	// sort by the embedded timestamp (newest first) — the "manual-" infix means
-	// the raw filename doesn't sort chronologically.
+	// sort by the embedded timestamp (newest first) — the "manual-"/"prerestore-"
+	// infix means the raw filename doesn't sort chronologically.
 	tsOf := func(name string) string {
 		if m := dumpRe.FindStringSubmatch(name); m != nil {
 			return m[1]
@@ -83,14 +83,17 @@ func (e *Engine) ListBackups() ([]Backup, error) {
 	return out, nil
 }
 
-func backupLabel(ts string, manual, withFiles bool) string {
+func backupLabel(name, ts string, withFiles bool) string {
 	when := ts
 	if t, err := time.Parse("20060102-150405", ts); err == nil {
 		when = t.Format("2006-01-02 15:04")
 	}
 	kind := "daily"
-	if manual {
+	switch {
+	case strings.HasPrefix(name, "care-manual-"):
 		kind = "manual"
+	case strings.HasPrefix(name, "care-prerestore-"):
+		kind = "auto pre-restore"
 	}
 	scope := "DB only"
 	if withFiles {
@@ -130,8 +133,23 @@ func (e *Engine) Restore(dbDump, filesArchive string) error {
 	if err := e.dc("up", "-d", "db", "backup"); err != nil {
 		return err
 	}
+	e.waitForDB()
+
+	// SAFETY GATE — never drop the live database until we know we can recover.
+	// (1) Prove the chosen dump is actually readable before touching anything.
+	if err := e.verifyDump(dbDump); err != nil {
+		return fmt.Errorf("refusing to restore: %w", err)
+	}
+	// (2) Take an automatic safety dump of the CURRENT data, so a bad restore is
+	//     recoverable. If even this fails, abort — better to keep working data.
+	safety, err := e.safetyDump()
+	if err != nil {
+		return fmt.Errorf("refusing to restore: could not take a safety backup first: %w", err)
+	}
+	e.logln("Safety backup of current data saved: " + safety)
+
 	if err := e.restoreDB(dbDump); err != nil {
-		return err
+		return fmt.Errorf("%w — your data was NOT lost; restore the safety backup %s to get back to where you were", err, safety)
 	}
 	if filesArchive != "" {
 		if err := e.restoreFiles(filesArchive); err != nil {
@@ -146,14 +164,44 @@ func (e *Engine) Restore(dbDump, filesArchive string) error {
 	if err := e.dc("up", "-d", "db", "redis", "backend"); err != nil {
 		return err
 	}
-	e.migrate()
+	if err := e.migrate(); err != nil {
+		return err
+	}
 	e.logln("Bringing CARE back up...")
 	if err := e.dc("up", "-d"); err != nil {
 		return err
 	}
 	e.logln("")
-	e.logln("Restore complete → http://" + e.mdnsName() + ".local/")
+	e.logln("Restore complete → open http://localhost/ on this computer.")
 	return nil
+}
+
+// verifyDump proves a dump is readable (pg_restore --list) before the caller
+// drops the live database. Catches truncated/corrupt dumps — exactly the ones a
+// failed backup might have left behind as the "newest" restorable point.
+func (e *Engine) verifyDump(dump string) error {
+	if err := e.dc("exec", "-T", "backup", "sh", "-c",
+		`pg_restore --list "/backups/`+dump+`" >/dev/null`); err != nil {
+		return fmt.Errorf("backup %s is unreadable or corrupt (failed pg_restore --list)", dump)
+	}
+	return nil
+}
+
+// safetyDump captures the current database to care-prerestore-<ts>.dump before a
+// destructive restore, and returns the filename. Verified readable before we
+// trust it. This is the automatic undo point for a restore gone wrong.
+func (e *Engine) safetyDump() (string, error) {
+	ts := time.Now().UTC().Format("20060102-150405")
+	name := "care-prerestore-" + ts + ".dump"
+	script := `set -e
+export PGPASSWORD="$POSTGRES_PASSWORD"
+pg_dump -h "${POSTGRES_HOST:-db}" -U "${POSTGRES_USER:-postgres}" -Fc -d "${POSTGRES_DB:-care}" -f "/backups/` + name + `.partial"
+pg_restore --list "/backups/` + name + `.partial" >/dev/null
+mv "/backups/` + name + `.partial" "/backups/` + name + `"`
+	if err := e.dc("exec", "-T", "backup", "sh", "-c", script); err != nil {
+		return "", err
+	}
+	return name, nil
 }
 
 func (e *Engine) mustExist(name string) error {

@@ -78,13 +78,17 @@ func (e *Engine) beRepo() string {
 func (e *Engine) feRepo() string {
 	return e.get("CARE_FE_REPO", "https://github.com/ohcnetwork/care_fe.git")
 }
-func (e *Engine) beRef() string  { return e.get("CARE_BE_REF", "develop") }
-func (e *Engine) feRef() string  { return e.get("CARE_FE_REF", "develop") }
-func (e *Engine) beDir() string  { return e.get("CARE_BE_DIR", filepath.Join(e.Kit, "care")) }
-func (e *Engine) feDir() string  { return e.get("CARE_FE_DIR", filepath.Join(e.Kit, "care_fe")) }
-func (e *Engine) mdnsName() string { return e.get("CARE_MDNS_NAME", "care") }
+func (e *Engine) beRef() string         { return e.get("CARE_BE_REF", "develop") }
+func (e *Engine) feRef() string         { return e.get("CARE_FE_REF", "develop") }
+func (e *Engine) beDir() string         { return e.get("CARE_BE_DIR", filepath.Join(e.Kit, "care")) }
+func (e *Engine) feDir() string         { return e.get("CARE_FE_DIR", filepath.Join(e.Kit, "care_fe")) }
+func (e *Engine) mdnsName() string      { return e.get("CARE_MDNS_NAME", "care") }
 func (e *Engine) adminPassword() string { return e.get("CARE_ADMIN_PASSWORD", "admin") }
-func (e *Engine) noMDNS() bool   { return e.get("CARE_NO_MDNS", "0") == "1" }
+func (e *Engine) noMDNS() bool          { return e.get("CARE_NO_MDNS", "0") == "1" }
+
+// buildFromSource is the fallback/dev path: clone + docker-build the CARE images
+// locally instead of pulling the pinned prebuilt ones. Default is to pull.
+func (e *Engine) buildFromSource() bool { return e.get("BUILD_FROM_SOURCE", "0") == "1" }
 
 func (e *Engine) backupDir() string {
 	if d := e.get("BACKUP_DIR", ""); d != "" {
@@ -166,15 +170,20 @@ func loginShellPath() string {
 }
 
 // baseEnv is the environment every docker/git call gets: the inherited env, an
-// augmented PATH, and the vars docker-compose.yml reads.
+// augmented PATH, and the image-tag + BACKUP_DIR vars docker-compose.yml
+// interpolates. Credentials (Postgres, MinIO) are NOT injected here — compose
+// reads them from backend.env via env_file, so there is exactly one source of
+// truth and rotating backend.env rotates everything.
 func (e *Engine) baseEnv() []string {
 	env := os.Environ()
 	set := func(k, v string) { env = append(env, k+"="+v) }
 	set("PATH", augmentedPath())
 	set("BACKEND_IMAGE", e.backendImage())
 	set("FRONTEND_IMAGE", e.frontendImage())
-	set("MINIO_ACCESS_KEY", "minioadmin")
-	set("MINIO_SECRET_KEY", "minioadmin")
+	set("DB_IMAGE", e.get("DB_IMAGE", "postgres:17.5-alpine"))
+	set("REDIS_IMAGE", e.get("REDIS_IMAGE", "redis:8.0-alpine"))
+	set("MINIO_IMAGE", e.get("MINIO_IMAGE", "minio/minio:RELEASE.2025-09-07T16-13-09Z"))
+	set("CADDY_IMAGE", e.get("CADDY_IMAGE", "caddy:2.11.4-alpine"))
 	set("BACKUP_DIR", e.backupDir())
 	for k, v := range e.Env {
 		set(k, v)
@@ -197,6 +206,7 @@ func (e *Engine) run(extraEnv []string, name string, args ...string) error {
 	cmd := exec.Command(name, args...)
 	cmd.Dir = e.workdir()
 	cmd.Env = append(e.baseEnv(), extraEnv...)
+	HideWindow(cmd)
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -230,6 +240,7 @@ func (e *Engine) capture(name string, args ...string) (string, error) {
 	cmd := exec.Command(name, args...)
 	cmd.Dir = e.workdir()
 	cmd.Env = e.baseEnv()
+	HideWindow(cmd)
 	out, err := cmd.Output()
 	return strings.TrimSpace(string(out)), err
 }
@@ -238,4 +249,16 @@ func (e *Engine) capture(name string, args ...string) (string, error) {
 // compose `name:` key — we never pass -v, so volumes/data always survive.
 func (e *Engine) dc(args ...string) error {
 	return e.run(nil, "docker", append([]string{"compose"}, args...)...)
+}
+
+// captureCompose runs `docker compose <args>` and returns its combined
+// stdout+stderr (trimmed). Used when the caller must inspect the output — e.g.
+// telling "superuser already exists" apart from a real createsuperuser failure.
+func (e *Engine) captureCompose(args ...string) (string, error) {
+	cmd := exec.Command("docker", append([]string{"compose"}, args...)...)
+	cmd.Dir = e.workdir()
+	cmd.Env = e.baseEnv()
+	HideWindow(cmd)
+	out, err := cmd.CombinedOutput()
+	return strings.TrimSpace(string(out)), err
 }

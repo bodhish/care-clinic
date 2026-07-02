@@ -2,30 +2,63 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"io/fs"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
 
 	"care-clinic/app/internal/care"
 
+	qrcode "github.com/skip2/go-qrcode"
 	wruntime "github.com/wailsapp/wails/v2/pkg/runtime"
 )
+
+// kitVersion is bumped whenever a MANAGED kit file (docker-compose.yml,
+// Caddyfile, clinic_settings.py, versions.env, minio/, scripts/) changes shape,
+// so an app upgrade re-unpacks those into an existing install instead of leaving
+// a clinic running the old compose/Caddyfile/backup.sh forever.
+const kitVersion = "2"
 
 // App is the Wails bridge: every exported method is callable from the web UI as
 // window.go.main.App.<Method>. It owns config persistence and drives the engine.
 type App struct {
-	ctx context.Context
-	kit fs.FS // embedded deployment kit
+	ctx     context.Context
+	kit     fs.FS // embedded deployment kit
+	version string
+	mdns    *care.MDNSResponder
 }
 
-func NewApp(kit fs.FS) *App {
+func NewApp(kit fs.FS, version string) *App {
 	care.FixPath() // make docker/git findable when launched from Finder/Explorer
-	return &App{kit: kit}
+	return &App{kit: kit, version: version}
 }
 
-func (a *App) startup(ctx context.Context) { a.ctx = ctx }
+func (a *App) startup(ctx context.Context) {
+	a.ctx = ctx
+	a.startMDNS() // advertise <name>.local so phones can reach the box by name
+}
+
+// startMDNS runs the embedded mDNS responder so <name>.local resolves to this
+// machine on the LAN, with no computer rename. Best-effort: if the socket can't
+// open, devices still use the LAN IP the panel shows.
+func (a *App) startMDNS() {
+	host := strings.TrimSuffix(a.loadConfig().MDNSName, ".local")
+	if host == "" {
+		host = "care"
+	}
+	if r, err := care.StartMDNS(host); err == nil {
+		a.mdns = r
+	}
+}
+
+// shutdown stops the responder when the app closes (Wails OnShutdown).
+func (a *App) shutdown(ctx context.Context) { a.mdns.Stop() }
+
+// AppVersion returns the desktop-app version (stamped by the release pipeline).
+func (a *App) AppVersion() string { return a.version }
 
 // --- persisted config -------------------------------------------------------
 
@@ -79,20 +112,77 @@ func (a *App) kitDir() string {
 	return filepath.Join(base, "care-clinic", "kit")
 }
 
-// ensureKit unpacks the embedded kit into the writable kit dir once; existing
-// (user-edited) files are left untouched.
+// managedKitFiles are regenerated from the embedded kit on every app upgrade.
+// They carry no user data — leaving them stale is what makes an upgraded clinic
+// keep running the old compose/Caddyfile/backup.sh. The user-owned env files
+// (backend.env, frontend.env) are NOT here: they hold generated secrets and
+// operator edits, so they're only key-merged, never overwritten.
+var managedKitFiles = []string{
+	"docker-compose.yml", "Caddyfile", "clinic_settings.py",
+	"versions.env", "minio", "scripts",
+}
+
+// ensureKit unpacks the embedded kit into the writable kit dir on first run,
+// and on later app upgrades refreshes the managed files (compose/Caddyfile/…)
+// while preserving user files — appending only brand-new keys to the env files.
 func (a *App) ensureKit() (string, error) {
 	dest := a.kitDir()
-	if _, err := os.Stat(filepath.Join(dest, "docker-compose.yml")); err == nil {
+	versionFile := filepath.Join(dest, ".kit-version")
+
+	if _, err := os.Stat(filepath.Join(dest, "docker-compose.yml")); err != nil {
+		// First run — unpack everything.
+		if err := a.unpackKit(dest, nil); err != nil {
+			return dest, err
+		}
+		return dest, os.WriteFile(versionFile, []byte(kitVersion), 0o644)
+	}
+
+	// Existing install — refresh managed files if the embedded kit is newer.
+	cur, _ := os.ReadFile(versionFile)
+	if strings.TrimSpace(string(cur)) == kitVersion {
 		return dest, nil
 	}
-	err := fs.WalkDir(a.kit, "kit", func(p string, d fs.DirEntry, err error) error {
+	if err := a.unpackKit(dest, managedKitFiles); err != nil {
+		return dest, err
+	}
+	for _, name := range []string{"backend.env", "frontend.env"} {
+		if err := a.mergeEnvDefaults(dest, name); err != nil {
+			return dest, err
+		}
+	}
+	return dest, os.WriteFile(versionFile, []byte(kitVersion), 0o644)
+}
+
+// unpackKit writes the embedded kit to dest. If only is non-nil, only those
+// top-level entries are written (used to refresh managed files on upgrade).
+func (a *App) unpackKit(dest string, only []string) error {
+	want := func(rel string) bool {
+		if only == nil {
+			return true
+		}
+		top := rel
+		if i := strings.IndexByte(rel, '/'); i >= 0 {
+			top = rel[:i]
+		}
+		for _, o := range only {
+			if top == o {
+				return true
+			}
+		}
+		return false
+	}
+	return fs.WalkDir(a.kit, "kit", func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		rel := strings.TrimPrefix(p, "kit")
-		rel = strings.TrimPrefix(rel, "/")
-		if rel == "" {
+		rel := strings.TrimPrefix(strings.TrimPrefix(p, "kit"), "/")
+		if rel == "" || (d.IsDir() && !want(rel)) {
+			if rel != "" && d.IsDir() && !want(rel) {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if !d.IsDir() && !want(rel) {
 			return nil
 		}
 		target := filepath.Join(dest, rel)
@@ -112,7 +202,46 @@ func (a *App) ensureKit() (string, error) {
 		}
 		return os.WriteFile(target, data, mode)
 	})
-	return dest, err
+}
+
+// mergeEnvDefaults appends KEY=default lines from the embedded template that a
+// user's existing env file is missing (e.g. a new setting added in an app
+// update), without touching any existing value. It never removes or rewrites
+// existing lines, so generated secrets and operator edits survive.
+func (a *App) mergeEnvDefaults(dest, name string) error {
+	tmpl, err := fs.ReadFile(a.kit, "kit/"+name)
+	if err != nil {
+		return nil // template not present — nothing to merge
+	}
+	existingBytes, err := os.ReadFile(filepath.Join(dest, name))
+	if err != nil {
+		return nil // no user file yet — first-run unpack already wrote it
+	}
+	have := map[string]bool{}
+	for _, line := range strings.Split(string(existingBytes), "\n") {
+		if k, _, ok := strings.Cut(strings.TrimSpace(line), "="); ok {
+			have[strings.TrimSpace(k)] = true
+		}
+	}
+	var add []string
+	for _, line := range strings.Split(string(tmpl), "\n") {
+		t := strings.TrimSpace(line)
+		if t == "" || strings.HasPrefix(t, "#") {
+			continue
+		}
+		if k, _, ok := strings.Cut(t, "="); ok && !have[strings.TrimSpace(k)] {
+			add = append(add, line)
+		}
+	}
+	if len(add) == 0 {
+		return nil
+	}
+	merged := string(existingBytes)
+	if !strings.HasSuffix(merged, "\n") {
+		merged += "\n"
+	}
+	merged += "\n# --- added by an app update ---\n" + strings.Join(add, "\n") + "\n"
+	return os.WriteFile(filepath.Join(dest, name), []byte(merged), 0o600)
 }
 
 // engine builds an Engine bound to the kit dir, streaming logs to the UI.
@@ -148,10 +277,144 @@ func (a *App) GetState() AppState {
 	}
 }
 
-func (a *App) DockerStatus() care.DockerStatus { return a.engine(nil).DockerCheck() }
+func (a *App) DockerStatus() care.DockerStatus  { return a.engine(nil).DockerCheck() }
+func (a *App) ComposeStatus() care.DockerStatus { return a.engine(nil).ComposeCheck() }
 func (a *App) GitStatus() care.DockerStatus     { return a.engine(nil).GitCheck() }
-func (a *App) MDNSStatus() care.NameStatus       { return a.engine(nil).MDNSCheck() }
-func (a *App) CareHealth() care.Health           { return a.engine(nil).Ping() }
+func (a *App) MDNSStatus() care.NameStatus      { return a.engine(nil).MDNSCheck() }
+func (a *App) CareHealth() care.Health          { return a.engine(nil).Ping() }
+func (a *App) BackupHealth() care.BackupStatus  { return a.engine(nil).BackupHealth() }
+
+// AccessInfo tells the operator every way devices can reach the clinic — the
+// LAN IP (works on every phone, including ones that can't resolve .local), the
+// care.local name, and a QR code (PNG data URL) for the IP address so staff can
+// scan instead of typing.
+type AccessInfo struct {
+	IP           string `json:"ip"`
+	IPURL        string `json:"ip_url"`
+	MDNSURL      string `json:"mdns_url"`
+	MDNSResolves bool   `json:"mdns_resolves"` // does <name>.local actually resolve here?
+	QRDataURL    string `json:"qr_data_url"`
+}
+
+func (a *App) AccessInfo() AccessInfo {
+	cfg := a.loadConfig()
+	name := cfg.MDNSName
+	if name == "" {
+		name = "care.local"
+	}
+	info := AccessInfo{MDNSURL: "http://" + name + "/"}
+	// care.local only resolves if this computer advertises it (i.e. is named
+	// "care"). Check, so the UI can lead with the LAN IP instead of a dead name.
+	if _, err := net.LookupHost(strings.TrimSuffix(name, "/")); err == nil {
+		info.MDNSResolves = true
+	}
+	if ip := care.LANIP(); ip != "" {
+		info.IP = ip
+		info.IPURL = "http://" + ip + "/"
+		// The QR points at the IP — the address that works on every device,
+		// including older Android phones that can't resolve .local at all.
+		if png, err := qrcode.Encode(info.IPURL, qrcode.Medium, 220); err == nil {
+			info.QRDataURL = "data:image/png;base64," + base64.StdEncoding.EncodeToString(png)
+		}
+	}
+	return info
+}
+
+// SystemInfo surfaces the operational health a clinic box needs visible: free
+// disk on the backup + data volumes, and the versions that are running.
+type SystemInfo struct {
+	AppVersion    string `json:"app_version"`
+	BackendImage  string `json:"backend_image"`
+	FrontendImage string `json:"frontend_image"`
+	DiskFreeGB    int    `json:"disk_free_gb"`
+	DiskLow       bool   `json:"disk_low"`
+}
+
+func (a *App) SystemInfo() SystemInfo {
+	free := care.DiskFree(a.kitDir())
+	gb := int(free / (1 << 30))
+	be, fe := a.kitImageVersions()
+	return SystemInfo{
+		AppVersion:    a.version,
+		BackendImage:  be,
+		FrontendImage: fe,
+		DiskFreeGB:    gb,
+		DiskLow:       free > 0 && free < 5*(1<<30), // < 5 GB
+	}
+}
+
+// kitImageVersions reads the pinned image tags from the installed versions.env.
+func (a *App) kitImageVersions() (backend, frontend string) {
+	b, err := os.ReadFile(filepath.Join(a.kitDir(), "versions.env"))
+	if err != nil {
+		return "", ""
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		line = strings.TrimSpace(line)
+		if k, v, ok := strings.Cut(line, "="); ok {
+			switch strings.TrimSpace(k) {
+			case "BACKEND_IMAGE":
+				backend = strings.TrimSpace(v)
+			case "FRONTEND_IMAGE":
+				frontend = strings.TrimSpace(v)
+			}
+		}
+	}
+	return backend, frontend
+}
+
+// Preflight bundles the pre-setup checks the wizard runs so a run can't fail 15
+// minutes in on something knowable up front: Docker + its compose plugin, Git
+// (when building locally), enough free disk, and that port 80 is available.
+type Preflight struct {
+	Docker        care.DockerStatus `json:"docker"`
+	Compose       care.DockerStatus `json:"compose"`
+	Git           care.DockerStatus `json:"git"`
+	BuildsLocally bool              `json:"builds_locally"`
+	DiskFreeGB    int               `json:"disk_free_gb"`
+	DiskOK        bool              `json:"disk_ok"`
+	Port80        bool              `json:"port80"`
+}
+
+func (a *App) Preflight() Preflight {
+	e := a.engine(nil)
+	builds := a.buildsLocally()
+	// Local builds write git checkouts + docker build cache under the kit dir and
+	// need noticeably more room than a pull; ask for more headroom then.
+	needGB := uint64(8)
+	if builds {
+		needGB = 15
+	}
+	free := care.DiskFree(a.kitDir())
+	return Preflight{
+		Docker:        e.DockerCheck(),
+		Compose:       e.ComposeCheck(),
+		Git:           e.GitCheck(),
+		BuildsLocally: builds,
+		DiskFreeGB:    int(free / (1 << 30)),
+		DiskOK:        free == 0 || free >= needGB*(1<<30), // 0 = couldn't read
+		Port80:        care.PortFree("80"),
+	}
+}
+
+// buildsLocally reports whether setup will build the CARE images from source
+// (the default) vs pull prebuilt ones — read from the embedded kit's versions.env
+// so the wizard knows before the kit is unpacked.
+func (a *App) buildsLocally() bool {
+	// Explicit process/env override wins (matches the engine's resolution).
+	if v := os.Getenv("BUILD_FROM_SOURCE"); v != "" {
+		return v == "1"
+	}
+	if b, err := fs.ReadFile(a.kit, "kit/versions.env"); err == nil {
+		for _, line := range strings.Split(string(b), "\n") {
+			line = strings.TrimSpace(line)
+			if k, v, ok := strings.Cut(line, "="); ok && strings.TrimSpace(k) == "BUILD_FROM_SOURCE" {
+				return strings.TrimSpace(v) == "1"
+			}
+		}
+	}
+	return true // default is build-from-source
+}
 
 // --- actions (async; stream logs, finish with a care-done event) ------------
 
@@ -163,7 +426,9 @@ var allowed = map[string]bool{
 func (a *App) run(e *care.Engine, fn func() error, markSetup bool) {
 	go func() {
 		code := 0
-		if err := fn(); err != nil {
+		// WithLock serialises against the CLI, autostart, and a second app window
+		// so two mutating actions never race the same compose project.
+		if err := e.WithLock(fn); err != nil {
 			wruntime.EventsEmit(a.ctx, "care-log", "error: "+err.Error())
 			code = 1
 		}
@@ -224,6 +489,13 @@ func (a *App) RunSetup(mdnsName, adminPassword, installDir, backupDir string) er
 	if strings.TrimSpace(backupDir) != "" {
 		cfg.BackupDir = filepath.Join(strings.TrimSpace(backupDir), "care-db-backups")
 	}
+	// A blank or default admin password guards real patient records on a shared
+	// WiFi — refuse it. The wizard also enforces this, but never trust the client.
+	adminPw := strings.TrimSpace(adminPassword)
+	if len(adminPw) < 8 || strings.EqualFold(adminPw, "admin") {
+		return errString("choose an admin password of at least 8 characters (not 'admin')")
+	}
+
 	if err := a.saveConfig(cfg); err != nil {
 		return err
 	}
@@ -231,14 +503,10 @@ func (a *App) RunSetup(mdnsName, adminPassword, installDir, backupDir string) er
 		return err
 	}
 
-	adminPw := adminPassword
-	if adminPw == "" {
-		adminPw = "admin"
-	}
 	e := a.engine(map[string]string{
 		"CARE_MDNS_NAME":      host,
 		"CARE_ADMIN_PASSWORD": adminPw,
-		"CARE_NO_MDNS":        "1", // naming is a verified wizard step; don't retry sudo here
+		"CARE_NO_MDNS":        "1", // the desktop app owns naming; don't sudo-rename here
 	})
 	a.run(e, func() error {
 		if err := e.Setup(); err != nil {
@@ -319,11 +587,20 @@ func (a *App) ConfirmUninstall(removeBackups bool) bool {
 func (a *App) RunUninstall(removeImages, removeBackups bool) error {
 	e := a.engine(nil)
 	go func() {
-		_ = e.Uninstall(care.UninstallOptions{
-			RemoveImages:  removeImages,
-			RemoveKit:     true,
-			RemoveBackups: removeBackups,
+		err := e.WithLock(func() error {
+			return e.Uninstall(care.UninstallOptions{
+				RemoveImages:  removeImages,
+				RemoveKit:     true,
+				RemoveBackups: removeBackups,
+			})
 		})
+		if err != nil {
+			// Uninstall refused (e.g. Docker down) — do NOT clear app state, so the
+			// user can fix the issue and retry without a wedged half-uninstall.
+			wruntime.EventsEmit(a.ctx, "care-log", "error: "+err.Error())
+			wruntime.EventsEmit(a.ctx, "care-done", 1)
+			return
+		}
 		_ = a.SetAutostart(false)     // remove the login-item, if any
 		_ = os.Remove(a.configPath()) // forget setup — next launch shows the wizard
 		wruntime.EventsEmit(a.ctx, "care-log", "")

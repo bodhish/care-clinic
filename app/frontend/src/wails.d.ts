@@ -15,6 +15,31 @@ type Backup = {
   manual: boolean;
   size_bytes: number;
 };
+type Preflight = {
+  docker: DockerStatus;
+  compose: DockerStatus;
+  git: DockerStatus;
+  builds_locally: boolean;
+  disk_free_gb: number;
+  disk_ok: boolean;
+  port80: boolean;
+};
+type AccessInfo = { ip: string; ip_url: string; mdns_url: string; mdns_resolves: boolean; qr_data_url: string };
+type SystemInfo = {
+  app_version: string;
+  backend_image: string;
+  frontend_image: string;
+  disk_free_gb: number;
+  disk_low: boolean;
+};
+type BackupStatus = {
+  last_run: string;
+  status: string;
+  message: string;
+  retention_days: number;
+  age_hours: number;
+  stale: boolean;
+};
 
 declare global {
   interface Window {
@@ -23,9 +48,15 @@ declare global {
         App: {
           GetState(): Promise<AppState>;
           DockerStatus(): Promise<DockerStatus>;
+          ComposeStatus(): Promise<DockerStatus>;
           GitStatus(): Promise<DockerStatus>;
           MDNSStatus(): Promise<NameStatus>;
           CareHealth(): Promise<Health>;
+          Preflight(): Promise<Preflight>;
+          AccessInfo(): Promise<AccessInfo>;
+          SystemInfo(): Promise<SystemInfo>;
+          BackupHealth(): Promise<BackupStatus>;
+          AppVersion(): Promise<string>;
           CareAction(action: string): Promise<void>;
           CareStatus(): Promise<string>;
           RunSetup(
@@ -36,7 +67,7 @@ declare global {
           ): Promise<void>;
           ReadEnv(name: string): Promise<string>;
           WriteEnv(name: string, content: string): Promise<void>;
-          ListBackups(): Promise<Backup[]>;
+          ListBackups(): Promise<Backup[] | null>;
           ConfirmRestore(filesIncluded: boolean): Promise<boolean>;
           RestoreBackup(dbDump: string, filesArchive: string): Promise<void>;
           ConfirmUninstall(removeBackups: boolean): Promise<boolean>;

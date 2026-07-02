@@ -12,37 +12,33 @@
       <header>
         <div class="title"><h1>Welcome to CARE&nbsp;Clinic</h1></div>
       </header>
-      <p class="lead">A one-time setup. Complete the three required checks, then Install &amp; Start.</p>
+      <p class="lead">A one-time setup. Make sure Docker is ready, choose a password, then Install &amp; Start.</p>
 
       <section class="card">
         <h2><span class="dot" id="dockerDot"></span> 1 · Docker <span class="req">required</span></h2>
         <div class="docker-row">
           <span id="dockerMsg">checking…</span>
-          <button id="check-docker" class="ghost">Check</button>
+          <button id="check-docker" class="ghost">Re-check</button>
         </div>
-        <p class="hint">CARE runs on Docker. Install <b>Docker Desktop</b>, start it, then Check.</p>
+        <p class="hint">CARE runs on Docker. Install <b>Docker Desktop</b>, start it, then Re-check. Building CARE locally also needs <b>Git</b> — the check below will tell you if it's missing.</p>
+        <p class="hint" id="preflightMsg"></p>
       </section>
 
       <section class="card">
-        <h2><span class="dot" id="gitDot"></span> 2 · Git <span class="req">required</span></h2>
-        <div class="docker-row">
-          <span id="gitMsg">checking…</span>
-          <button id="check-git" class="ghost">Check</button>
-        </div>
-        <p class="hint">Used once to download + build CARE. Install <b>Git</b> (Git for Windows / Xcode CLT / <code>apt-get git</code>), then Check.</p>
+        <h2>2 · Admin password <span class="req">required</span></h2>
+        <label class="field">
+          <span>Password for the first admin login (username <b>admin</b>) — at least 8 characters</span>
+          <input id="adminpw" type="password" placeholder="choose a password" />
+        </label>
+        <label class="field" style="margin-top:8px">
+          <span>Confirm password</span>
+          <input id="adminpw2" type="password" placeholder="type it again" />
+        </label>
+        <p class="hint" id="pwMsg">Anyone on the WiFi can reach the login page — pick a real password, not <code>admin</code>.</p>
       </section>
 
       <section class="card">
-        <h2><span class="dot" id="mdnsDot"></span> 3 · Network name — <code>care.local</code> <span class="req">required</span></h2>
-        <div class="docker-row">
-          <span id="mdnsMsg">checking…</span>
-          <button id="check-mdns" class="ghost">Check</button>
-        </div>
-        <p class="hint" id="mdnsHow">Devices reach the clinic at <code>http://care.local</code>. This must be set before installing.</p>
-      </section>
-
-      <section class="card">
-        <h2>4 · Install location</h2>
+        <h2>3 · Install location</h2>
         <div class="docker-row">
           <button id="choose-dir" class="ghost">Choose folder…</button>
           <span id="dirPath">Default app location</span>
@@ -51,7 +47,7 @@
       </section>
 
       <section class="card">
-        <h2>5 · Backup location</h2>
+        <h2>4 · Backup location</h2>
         <div class="docker-row">
           <button id="choose-backup" class="ghost">Choose folder…</button>
           <span id="backupPath">Desktop (default)</span>
@@ -60,16 +56,17 @@
       </section>
 
       <section class="card">
-        <h2>6 · Admin password</h2>
-        <label class="field">
-          <span>Password for the first admin login (username <b>admin</b>)</span>
-          <input id="adminpw" type="password" placeholder="leave blank to use 'admin'" />
-        </label>
+        <h2>5 · Network name — <code>care.local</code> <span class="req" style="color:var(--muted);border-color:var(--border)">optional</span></h2>
+        <div class="docker-row">
+          <span id="mdnsMsg">checking…</span>
+          <button id="check-mdns" class="ghost">Check</button>
+        </div>
+        <p class="hint" id="mdnsHow">Devices can always reach the clinic by the server's IP address (shown after setup). <code>care.local</code> is a nicer name that works on most — but not all — phones.</p>
       </section>
 
       <div class="wizard-actions">
         <button id="install" class="primary" disabled>Install &amp; Start</button>
-        <span id="install-note" class="hint">Complete steps 1–3 to continue.</span>
+        <span id="install-note" class="hint">Start Docker and choose a password to continue.</span>
       </div>
 
       <section class="console" id="wizard-console" hidden>
@@ -91,11 +88,13 @@
         <a id="openLink" href="#" target="_blank" rel="noreferrer">Open ↗</a>
       </header>
 
+      <div class="banner" id="docker-banner" hidden></div>
+
       <section class="actions">
         <button id="btn-start" class="primary">▶ Start</button>
         <button id="btn-stop">■ Stop</button>
         <button id="btn-restart">⟳ Restart</button>
-        <button id="btn-rebuild-frontend">⤓ Rebuild app</button>
+        <button id="btn-rebuild-frontend">⤓ Update app</button>
         <button id="btn-backup-now">⬇ Backup now</button>
         <label class="autostart" title="Start CARE automatically when this computer turns on">
           <input type="checkbox" id="autostart" />
@@ -103,10 +102,31 @@
         </label>
       </section>
 
+      <!-- Access: how devices reach the clinic (IP + QR + name) -->
+      <section class="card access-card">
+        <h2>Open on phones &amp; laptops</h2>
+        <div class="access-grid">
+          <div class="access-lines">
+            <div class="access-line"><span class="access-label">Phones &amp; tablets on the WiFi</span> <code id="access-ip">—</code></div>
+            <div class="access-line"><span class="access-label">On this computer</span> <code id="access-local">http://localhost/</code></div>
+            <div class="access-line" id="access-mdns-row"><span class="access-label">Friendly name</span> <code id="access-mdns">http://care.local/</code></div>
+            <p class="hint">On a phone, scan the code or type the WiFi address above — it works on every device. <code>care.local</code> is a nicer name but only works if this computer is named <code>care</code>; the IP address always works.</p>
+          </div>
+          <img id="access-qr" class="access-qr" alt="QR code for the clinic address" hidden />
+        </div>
+      </section>
+
+      <!-- Health strip: backup / disk / versions -->
+      <section class="health-strip">
+        <div class="health-item"><span class="health-dot" id="backup-dot"></span><span id="backup-health">backups: —</span></div>
+        <div class="health-item"><span class="health-dot" id="disk-dot"></span><span id="disk-health">disk: —</span></div>
+        <div class="health-item"><span id="version-health">version: —</span></div>
+      </section>
+
       <section class="envs">
         <details>
-          <summary>Backend settings — <code>backend.env</code></summary>
-          <p class="hint">Saving recreates the backend container so it re-reads these values. No image rebuild.</p>
+          <summary>Advanced settings — <code>backend.env</code></summary>
+          <p class="hint warn">For advanced users. These are the raw backend settings — a wrong value can stop CARE. Saving recreates the backend container so it re-reads them.</p>
           <div id="be-form" class="env-form"></div>
           <div class="env-form-actions">
             <button id="be-add" class="ghost">+ Add variable</button>
@@ -114,20 +134,21 @@
           </div>
         </details>
         <details>
-          <summary>Frontend settings — <code>frontend.env</code></summary>
-          <p class="hint">Vite bakes these at build time, so saving <b>rebuilds the app image</b> (a few minutes).</p>
+          <summary>Advanced settings — <code>frontend.env</code></summary>
+          <p class="hint">Applied by re-pulling/rebuilding the app image (a few minutes).</p>
           <div id="fe-form" class="env-form"></div>
           <div class="env-form-actions">
             <button id="fe-add" class="ghost">+ Add variable</button>
-            <button id="fe-save">Save &amp; rebuild app</button>
+            <button id="fe-save">Save &amp; update app</button>
           </div>
         </details>
         <details>
           <summary>Restore from a backup</summary>
           <p class="hint warn">
             Restoring <b>replaces</b> the current database (and uploaded files, when the backup
-            has them) with the one you pick. CARE is stopped during the restore and restarted after.
-            <b>This can't be undone</b> — take a fresh <b>Backup now</b> first if unsure.
+            has them) with the one you pick. A <b>safety backup of the current data is taken
+            automatically first</b>, and the chosen backup is checked before anything is replaced.
+            CARE is stopped during the restore and restarted after.
           </p>
           <div class="restore-row">
             <select id="restore-select" class="restore-select">
@@ -152,8 +173,9 @@
           <summary>⚠ Uninstall CARE Clinic</summary>
           <p class="hint warn">
             Removes CARE's containers and <b>all data volumes</b> (patient records and uploaded
-            files), the installed files, and the downloaded source. <b>This permanently deletes all
+            files), the installed files, and any downloaded source. <b>This permanently deletes all
             patient data and can't be undone.</b> Make sure you have a backup you can rely on first.
+            Docker must be running.
           </p>
           <label class="danger-opt">
             <input type="checkbox" id="uninstall-images" />

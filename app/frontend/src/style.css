@@ -247,6 +247,24 @@ button.ghost {
 .danger-opt input { margin-top: 1px; accent-color: var(--red); }
 .danger-actions { margin-top: 6px; }
 
+/* ---- access card (IP + QR + name) ---- */
+.access-card h2 { color: var(--teal-hi); font-size: 14px; margin: 0 0 10px; }
+.access-grid { display: flex; gap: 16px; align-items: center; justify-content: space-between; }
+.access-lines { flex: 1 1 auto; min-width: 0; }
+.access-line { font-size: 13px; margin: 5px 0; display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
+.access-label { color: var(--muted); flex: 0 0 auto; }
+.access-line code { color: var(--teal-hi); font-size: 13px; word-break: break-all; }
+.access-line.access-off code { color: var(--muted); }
+.access-qr { flex: 0 0 auto; width: 128px; height: 128px; border-radius: 8px; background: #fff; padding: 6px; }
+
+/* ---- health strip ---- */
+.health-strip { display: flex; flex-wrap: wrap; gap: 18px; padding: 2px 2px; font-size: 12.5px; color: var(--muted); }
+.health-item { display: flex; align-items: center; gap: 7px; }
+.health-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); flex: 0 0 auto; }
+.health-dot.ok { background: var(--green); }
+.health-dot.warn { background: var(--amber); }
+.health-dot.bad { background: var(--red); }
+
 /* single-window view switch */
 .view[hidden]{display:none!important;}
 
