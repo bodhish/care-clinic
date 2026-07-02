@@ -12,4 +12,8 @@ SECURE_SSL_REDIRECT = False     # don't bounce LAN http -> https
 SESSION_COOKIE_SECURE = False   # let admin/session + CSRF cookies work over http
 CSRF_COOKIE_SECURE = False
 SECURE_HSTS_SECONDS = 0
-CORS_ALLOW_ALL_ORIGINS = True   # the reverse proxy is same-origin anyway
+# The frontend is same-origin behind Caddy, so no cross-origin access is needed.
+# Leaving CORS wide open would let any web page a staffer visits read the API
+# with their session — keep it closed. (ALLOWED_HOSTS/CSRF_TRUSTED_ORIGINS in
+# backend.env already scope the LAN hostnames the box answers on.)
+CORS_ALLOW_ALL_ORIGINS = False
