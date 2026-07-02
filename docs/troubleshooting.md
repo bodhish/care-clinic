@@ -1,29 +1,38 @@
 # Troubleshooting
 
 Common problems and fixes. Most issues are one of: Docker not running, `care.local`
-not resolving, or the MinIO endpoint not reachable from other devices.
+not resolving (use the IP), or the MinIO endpoint not reachable from other devices.
 
 ---
 
 ## `care.local` doesn't open on a phone/laptop
 
-**Cause:** the name isn't being advertised, or the device doesn't speak mDNS.
+`care.local` is **optional** — every device can reach the clinic at the server's LAN
+IP, which the app shows with a QR code. So the quickest fix is almost always: **use the
+IP.** Older Android phones can't resolve `.local` at all and *must* use the IP.
 
-- **Confirm the server's name:**
-  - macOS: `scutil --get LocalHostName` → must be `care`. Fix: `sudo scutil --set LocalHostName care`.
-  - Linux: `hostname` → must be `care`, and `systemctl status avahi-daemon` active.
+- **Use the IP:** open the address the desktop app shows (or find it with `ipconfig` /
+  `ip addr` / `ifconfig`) — `http://<ip>/`. Scan the app's QR code to avoid typing.
+- **If file previews/uploads then fail on that device:** the presigned file endpoint is a
+  single host — set `BUCKET_EXTERNAL_ENDPOINT=http://<ip>:9100` in `backend.env` and run
+  `care start`. (The app itself is host-relative, so **no frontend rebuild is needed.**)
+- **Want the friendly name to work?** Confirm the server's name:
+  - macOS: `scutil --get LocalHostName` → should be `care`. Fix: `sudo scutil --set LocalHostName care`.
+  - Linux: `hostname` → should be `care`, and `systemctl status avahi-daemon` active.
   - Windows: rename the PC to `care` (Settings → System → About → Rename), set the network to **Private**, and allow **UDP 5353** in Windows Firewall. Recent Windows 11 then advertises `care.local` natively; older builds need **Apple Bonjour**.
-- **Test from the server itself:** open `http://care.local/` on the server's own browser. If that works but phones don't, it's the device's mDNS.
-- **Fallback — use the IP:** find the server's IP (`ipconfig` / `ip addr` / `ifconfig`) and open `http://<ip>/`. If you'll use the IP permanently, also set `BUCKET_EXTERNAL_ENDPOINT=http://<ip>:9100` in `backend.env` and rebuild the frontend with `REACT_CARE_API_URL=http://<ip>` (see [configuration.md](configuration.md)).
+- **Test from the server itself:** open `http://care.local/` on the server's own browser. If that works but phones don't, it's the device's mDNS — use the IP on those devices.
 - Give the server a **DHCP reservation** in the router so its IP never changes.
 
 ---
 
-## The installer's step 3 (`care.local`) won't go green
+## The installer's `care.local` check isn't green
+
+This check is **informational** now — it never blocks **Install & Start**, and you don't
+need it green to run the clinic (devices use the LAN IP). If you want the name anyway:
 
 - You set the name but didn't click **Check** again — click it.
 - On the Mac, the GUI can't run `sudo` — set the name in **Terminal** once (`sudo scutil --set LocalHostName care`), then **Check**.
-- On Windows, install **Bonjour** and rename the PC to `care`, then **Check** (or use a static IP via the CLI).
+- On Windows, install **Bonjour** and rename the PC to `care`, then **Check** (or just share the IP the app shows).
 
 ---
 
@@ -57,17 +66,31 @@ not resolving, or the MinIO endpoint not reachable from other devices.
 
 ## First setup fails partway (network / build error)
 
-- Setup needs **internet** to clone the repos and pull base images. Confirm connectivity.
-- Re-run **Install & Start** (or `care setup`) — it's safe to repeat: existing clones
-  and images are reused, and the secret/admin steps are idempotent.
-- Low disk space breaks image builds — you need ~10 GB free.
+- The default install needs **internet** to **clone** `care`/`care_fe` and fetch base
+  layers before it **builds** the images. Confirm connectivity, and that **Git** is
+  installed (the default build clones the repos).
+- Re-run **Install & Start** (or `care setup`) — it's safe to repeat: an already-built
+  image is reused, a half-finished clone is recovered, and the secret/admin steps are
+  idempotent (existing secrets are kept).
+- Low disk space breaks the build — the preflight wants **~15 GB free** (building needs
+  more room than pulling).
+- **"docker compose" not found:** you have Docker but not the Compose v2 plugin. Install
+  the `docker-compose-plugin` package (or update Docker Desktop); run `docker compose
+  version` to confirm.
+- If you don't customise CARE and want a faster, Git-free install, switch to **pull mode**
+  (`BUILD_FROM_SOURCE=0` in `versions.env`) and re-run setup.
 
 ---
 
 ## I changed `frontend.env` but nothing changed
 
-The frontend bakes its settings at **build** time. Run `care rebuild-frontend` (or
-**Save & rebuild** in the app) — a plain `start` won't pick up frontend changes.
+On the **default** install (`BUILD_FROM_SOURCE=1`) the frontend bakes its settings at
+build time, so an edit to `frontend.env` only takes effect after a **rebuild**: run `care
+rebuild-frontend` (or **Save & rebuild** in the app). (In the opt-in **pull mode**
+(`BUILD_FROM_SOURCE=0`) the prebuilt CI image is host-relative and already configured, so
+editing `frontend.env` has no effect at all.) To change the file endpoint use
+`BUCKET_EXTERNAL_ENDPOINT` in `backend.env` (then `care start`); to change image versions
+edit the pins in `versions.env`.
 
 ---
 
@@ -93,11 +116,20 @@ Docker volumes manually (`docker compose -p care-clinic down -v`) or a disk fail
 
 ## Reset everything and start clean (testing)
 
+The simplest way is the built-in uninstall, which is designed to be safe — it **refuses
+to run if Docker isn't running** and **verifies the data volumes are actually gone**
+before deleting the kit/config, so it can't leave patient-data volumes orphaned on disk:
+
+```bash
+care uninstall --images --yes    # containers + volumes + kit + images; keeps backups
+```
+Or by hand:
 ```bash
 docker compose -p care-clinic down -v --remove-orphans   # removes containers + volumes
-docker rmi care:clinic care_fe:clinic                    # force a rebuild next setup
 # remove saved app state (macOS path shown):
 rm -rf ~/Library/Application\ Support/care-clinic
 ```
-Then launch the app (or `care setup`) for a fresh install. **This deletes all data —
-only do it intentionally.**
+Then launch the app (or `care setup`) for a fresh install — it re-clones and rebuilds the
+pinned CARE images (or re-pulls them, in pull mode). **This deletes all data — only do it
+intentionally.** (Add `--backups` to also delete the backup folder; without it, backups
+are kept.)

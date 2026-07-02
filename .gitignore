@@ -13,3 +13,4 @@
 
 # Default backup dir if BACKUP_DIR is unset and compose runs from here.
 /db-backups/
+.gstack/

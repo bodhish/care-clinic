@@ -1,9 +1,11 @@
 # Install CARE Clinic on Linux
 
 Follow these once on the **server machine** — the computer that stays on and runs
-the clinic. Other devices install nothing; they open `http://care.local`.
+the clinic. Other devices install nothing; they open `http://care.local` (or the
+server's LAN IP the app shows).
 
-> Budget ~15–20 minutes for the first setup. Internet is needed **for setup only**.
+> Budget **~10–20 minutes** for the first setup (it **builds** the CARE images locally
+> from pinned commits). Internet is needed **for setup only**.
 
 ---
 
@@ -11,23 +13,25 @@ the clinic. Other devices install nothing; they open `http://care.local`.
 
 | Need | Why | How |
 |---|---|---|
-| A 64-bit Linux (Ubuntu/Debian/Fedora, etc.) | the server OS | — |
-| **Docker Engine** + **docker compose v2**, running | runs the whole stack | [docs.docker.com/engine/install](https://docs.docker.com/engine/install/) — install Docker Engine + the Compose plugin |
-| **git** | downloads + builds CARE once | `sudo apt install git` / `sudo dnf install git` |
-| **Avahi** | advertises `care.local` | `sudo apt install avahi-daemon` / `sudo dnf install avahi` (the CLI/app sets this up too) |
-| **WebKitGTK** (only for the desktop app) | renders the app window | `sudo apt install libgtk-3-0 libwebkit2gtk-4.0-37` |
+| A 64-bit Linux (**Ubuntu 24.04+ / Debian 13+** or equivalent) | the server OS | — |
+| **Docker Engine** + the **`docker compose` (v2) plugin**, running | runs the whole stack | [docs.docker.com/engine/install](https://docs.docker.com/engine/install/) — install Docker Engine + the Compose plugin |
+| **git** | required for the **default** install, which **builds** CARE from source and clones the repos; only the opt-in pull mode (`BUILD_FROM_SOURCE=0`) doesn't need it | `sudo apt install git` |
+| *(Optional)* **Avahi** | advertises `care.local` — a friendlier address than the IP, **not required** | `sudo apt install avahi-daemon` / `sudo dnf install avahi` (the CLI/app sets this up too) |
+| **WebKitGTK 4.1** (only for the desktop app) | renders the app window | `sudo apt install libgtk-3-0 libwebkit2gtk-4.1-0` (the app is built against webkit2gtk-4.1 on Ubuntu 24.04) |
 
 > Add your user to the `docker` group so you don't need `sudo` for Docker:
 > `sudo usermod -aG docker $USER` then log out/in.
 
-> **Hardware:** 8 GB RAM minimum (16 GB recommended), ~10 GB free disk.
+> **Hardware:** 8 GB RAM minimum (16 GB recommended), **~15 GB free disk** (building
+> needs more room than pulling).
 
 ---
 
-## 2. Name the machine `care`
+## 2. (Optional) Name the machine `care` for a friendly address
 
-Devices reach the clinic at `http://care.local`, advertised by Avahi once the
-hostname is `care`:
+Devices can always reach the clinic at the server's **LAN IP** (the app shows it, with
+a QR code). Naming the machine `care` just adds the nicer `http://care.local` address,
+advertised by Avahi once the hostname is `care` — **optional and best-effort**:
 
 ```bash
 sudo hostnamectl set-hostname care
@@ -39,9 +43,9 @@ Verify:
 hostname        # should print: care
 ```
 
-> The desktop installer **checks** this (step 3) and shows these instructions if it
-> isn't set. A GUI can't prompt for sudo, so run the commands above once in a terminal
-> (or run the CLI `care setup`, which does it for you with sudo).
+> The desktop installer **shows** whether this is set (informational — it no longer
+> blocks setup). A GUI can't prompt for sudo, so run the commands above once in a
+> terminal (or run the CLI `care setup`, which does it for you with sudo).
 
 ---
 
@@ -64,36 +68,42 @@ go run ./app/cmd/care setup     # then: ... start
 
 ## 4. Run the setup wizard (desktop app)
 
-Each gated step must be green:
+The wizard runs a quick **preflight** (Docker + its compose plugin + **Git** + ~15 GB
+free disk + port 80 free) and asks for a password:
 
-1. **Docker** — green when the Docker daemon is reachable.
-2. **Git** — green when git is installed.
-3. **Network name — care.local** — green once the hostname is `care` (step 2).
-4. **Install location** *(optional)*.
-5. **Backup location** *(optional)* — a separate/USB drive is recommended.
-6. **Admin password** *(optional)* — blank = `admin`.
+1. **Docker & Git** — the required checks; green when the Docker daemon (with the compose
+   plugin) is reachable and Git is installed (the default install builds CARE and clones
+   the repos).
+2. **Network name — care.local** — *informational only* (not a gate); shows whether the
+   hostname is `care`. Devices can always use the LAN IP.
+3. **Install location** *(optional)*.
+4. **Backup location** *(optional)* — a separate/USB drive is recommended.
+5. **Admin password** *(required)* — at least **8 characters**, not `admin`.
 
-Click **Install & Start**. It clones + builds CARE and starts the stack (several minutes).
+Click **Install & Start**. It clones the pinned CARE commits, **builds** the images
+locally, and starts the stack (**~10–20 minutes**).
 
 ---
 
 ## 5. Log in
 
-Open **http://care.local/** on any device on the WiFi:
+Open the clinic on any device on the WiFi — at **http://care.local/**, or at the
+**server's LAN IP** (the app shows it, with a QR code):
 
 - **Username:** `admin`
-- **Password:** what you set (or `admin`)
+- **Password:** the one you set.
 
-**Change it immediately** at `http://care.local/admin/`.
+You can change it later at `/admin/`.
 
 ---
 
 ## Run it headless (no desktop)
 
-On a server with no GUI, skip the desktop app entirely and use the CLI:
+On a server with no GUI, skip the desktop app entirely and use the CLI. `setup`
+requires an admin password (at least 8 characters, not `admin`):
 ```bash
 cd care-clinic
-go run ./app/cmd/care setup
+CARE_ADMIN_PASSWORD='a-strong-pw' go run ./app/cmd/care setup
 go run ./app/cmd/care start
 ```
 To start CARE on boot, the containers already have `restart: unless-stopped`, so once

@@ -1,10 +1,13 @@
 # Install CARE Clinic on Windows
 
 Follow these once on the **server PC** — the computer that stays on and runs the
-clinic. Other devices install nothing; they open `http://care.local`.
+clinic. Other devices install nothing; they open `http://care.local` (or the server's
+LAN IP the app shows).
 
-> Budget ~15–25 minutes for the first setup. Internet is needed **for setup only**.
-> The app is pure Go — **no WSL, no Git Bash, no bash** is required to run it.
+> Budget **~10–20 minutes** for the first setup (it **builds** the CARE images locally
+> from pinned commits). Internet is needed **for setup only**. The app is pure Go — **no
+> WSL, no Git Bash, no bash** is required to run it (the default build does need **Git for
+> Windows**, below).
 
 ---
 
@@ -13,22 +16,27 @@ clinic. Other devices install nothing; they open `http://care.local`.
 | Need | Why | How |
 |---|---|---|
 | **Windows 10/11** (64-bit) | the server OS | — |
-| **Docker Desktop**, running (WSL 2 backend) | runs the whole stack | [docker.com/products/docker-desktop](https://www.docker.com/products/docker-desktop/) → install → enable WSL 2 if prompted → open it |
-| **Git for Windows** | downloads + builds CARE once | [git-scm.com/download/win](https://git-scm.com/download/win) → install with defaults |
-| Working **mDNS** for `care.local` | so devices find the server by name (see step 2) | native on recent Windows 11; otherwise [Apple Bonjour](https://support.apple.com/kb/DL999) or a static IP |
+| **Docker Desktop** (with the `docker compose` plugin), running (WSL 2 backend) | runs the whole stack | [docker.com/products/docker-desktop](https://www.docker.com/products/docker-desktop/) → install → enable WSL 2 if prompted → open it |
+| **Git for Windows** | required for the **default** install, which **builds** CARE from source and clones the repos; only the opt-in pull mode (`BUILD_FROM_SOURCE=0`) doesn't need it | [git-scm.com/download/win](https://git-scm.com/download/win) |
+| *(Optional)* working **mDNS** for `care.local` | a friendlier address than the IP (see step 2) — **not required**; devices can always use the LAN IP | native on recent Windows 11; otherwise [Apple Bonjour](https://support.apple.com/kb/DL999) or a static IP |
 
-> **Hardware:** 8 GB RAM minimum (16 GB recommended), ~10 GB free disk. Docker
-> Desktop on Windows needs virtualization enabled in the BIOS (usually on by default).
+> **Hardware:** 8 GB RAM minimum (16 GB recommended), **~15 GB free disk** (building
+> needs more room than pulling). Docker Desktop on Windows needs virtualization enabled
+> in the BIOS (usually on by default).
 
 ---
 
-## 2. Make `care.local` resolvable
+## 2. (Optional) Make `care.local` resolvable
 
-Devices reach the clinic at `http://care.local`. **Windows can *resolve* `.local`
-names natively, and recent Windows 11 builds also *advertise* their own name** — so
-this often works with **no extra software** once the three settings below are right.
-The installer's **step-3 Check** tests whether `care.local` actually resolves, so you
-never have to guess.
+**You can skip this section** — every device can reach the clinic at the server's LAN
+IP, which the app shows with a QR code to scan. This step just adds the friendlier
+`http://care.local` address. (Older Android phones can't resolve `.local` at all, so
+they'll use the IP regardless.)
+
+If you do want the name: **Windows can *resolve* `.local` names natively, and recent
+Windows 11 builds also *advertise* their own name** — so this often works with **no
+extra software** once the three settings below are right. The installer **shows**
+whether `care.local` resolves (informational — it no longer blocks setup).
 
 **Why these settings?** Windows blocks device-discovery (mDNS) by default in two
 places: on **Public** networks, and at the **firewall**. You're unblocking both, then
@@ -72,46 +80,57 @@ Usually already allowed once the network is Private — add this only if devices
 
 **Option B — Static IP** (no extra software, no `.local`):
 - Give the PC a fixed IP (router DHCP reservation), e.g. `192.168.1.50`; staff open `http://192.168.1.50/`.
-- Also set `BUCKET_EXTERNAL_ENDPOINT=http://192.168.1.50:9100` in `backend.env`, and
-  `REACT_CARE_API_URL=http://192.168.1.50` in `frontend.env` (then `care rebuild-frontend`).
-- Since the frontend is built for `care.local` by default, **Option A is smoother** — use the static IP only if mDNS is blocked on your network.
+- The frontend is **host-relative**, so it just works at the IP — **no frontend rebuild
+  needed**. The one thing to set is file previews: put
+  `BUCKET_EXTERNAL_ENDPOINT=http://192.168.1.50:9100` in `backend.env`, then `care start`.
 
 > **Client devices need nothing.** Macs, iPhones, and Linux resolve `care.local` out
-> of the box; modern Android usually does too (older Android may need the IP).
+> of the box; modern Android usually does too (older Android needs the IP — which always
+> works).
 
 ---
 
 ## 3. Get the app
 
 1. Download `CARE-Clinic-windows.zip` from the project's **GitHub Releases** page.
-2. Unzip it. (Windows SmartScreen may warn about an unsigned app — **More info → Run anyway**.)
+2. Unzip it. The `.exe` is **unsigned**, so on first run Windows SmartScreen warns
+   ("Windows protected your PC") — click **More info → Run anyway**.
 3. Run **CARE Clinic.exe**.
+
+> **Windows 11 with Smart App Control** blocks unsigned apps outright — there's no
+> "Run anyway". If a machine has it on and won't run the build, either turn Smart App
+> Control off (Windows Security → App & browser control) or use the CLI.
 
 ---
 
 ## 4. Run the setup wizard
 
-The installer shows gated steps — each must be green before **Install & Start** enables:
+The wizard runs a quick **preflight** (Docker + its compose plugin + **Git** + ~15 GB
+free disk + port 80 free) and asks for a password:
 
-1. **Docker** — green when Docker Desktop is running.
-2. **Git** — green when Git for Windows is installed.
-3. **Network name — care.local** — green once `care.local` resolves (native on recent Windows 11 with a Private network + UDP 5353 allowed; otherwise via Bonjour — see step 2).
-4. **Install location** *(optional)*.
-5. **Backup location** *(optional)* — a USB/external drive is recommended.
-6. **Admin password** *(optional)* — blank = `admin`.
+1. **Docker & Git** — the required checks; green when Docker Desktop (with the compose
+   plugin) is running and Git for Windows is installed (the default install builds CARE
+   and clones the repos).
+2. **Network name — care.local** — *informational only* (not a gate); shows whether the
+   friendly name resolves. Devices can always use the LAN IP.
+3. **Install location** *(optional)*.
+4. **Backup location** *(optional)* — a USB/external drive is recommended.
+5. **Admin password** *(required)* — at least **8 characters**, not `admin`.
 
-Click **Install & Start**. It clones + builds CARE and starts the stack (several minutes).
+Click **Install & Start**. It clones the pinned CARE commits, **builds** the images
+locally, and starts the stack (**~10–20 minutes**).
 
 ---
 
 ## 5. Log in
 
-Open **http://care.local/** (or `http://<your-static-ip>/`) on any device on the WiFi:
+Open the clinic on any device on the WiFi — at **http://care.local/**, or at the
+**server's LAN IP** (the app shows it, with a QR code):
 
 - **Username:** `admin`
-- **Password:** what you set (or `admin`)
+- **Password:** the one you set.
 
-**Change it immediately** at `/admin/`.
+You can change it later at `/admin/`.
 
 ---
 

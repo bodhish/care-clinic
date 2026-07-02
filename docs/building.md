@@ -18,9 +18,9 @@ For *what the code does*, see [architecture.md](architecture.md). This page is a
 | **Wails CLI** | v2 | `go install github.com/wailsapp/wails/v2/cmd/wails@latest` |
 | **C toolchain** | — | macOS: Xcode CLT · Linux: `build-essential` + WebKitGTK dev libs · Windows: MSVC build tools |
 
-Linux desktop build deps:
+Linux desktop build deps (the app targets **webkit2gtk-4.1**, built on Ubuntu 24.04+):
 ```bash
-sudo apt install libgtk-3-dev libwebkit2gtk-4.0-dev build-essential
+sudo apt install libgtk-3-dev libwebkit2gtk-4.1-dev build-essential
 ```
 
 ---
@@ -100,14 +100,24 @@ go vet ./...        # static checks
 Artifacts: `CARE-Clinic-macos.zip` (`.app`), `CARE-Clinic-windows.zip` (`.exe`),
 `CARE-Clinic-linux.tar.gz` (binary).
 
-> **Signing/notarization** isn't set up yet, so users see an "unsigned app" warning
-> on first open (right-click → Open on macOS; "More info → Run anyway" on Windows).
-> Add Apple/Windows signing secrets to the workflow to remove it.
+> **Signing/notarization** isn't set up yet, so users see an "unsigned app" warning on
+> first open. On **macOS 15 (Sequoia)+** the right-click → Open bypass is gone — users go
+> to **System Settings → Privacy & Security → Open Anyway** (older macOS: right-click →
+> Open). On **Windows**, SmartScreen shows "More info → Run anyway"; machines with **Smart
+> App Control** on can't run unsigned builds at all. Add Apple/Windows signing secrets to
+> the workflow to remove these. See the per-OS install guides for the exact steps.
 
 ---
 
 ## Pinning CARE versions
 
-By default the engine builds `ohcnetwork/care` and `ohcnetwork/care_fe` at branch
-`develop`. To ship a reproducible release, set `CARE_BE_REF` / `CARE_FE_REF` (and the
-image tags) in `versions.env` — see [configuration.md](configuration.md#versionsenv).
+By default (`BUILD_FROM_SOURCE=1`) the engine **builds** the CARE images on the clinic
+machine: it clones `ohcnetwork/care` / `ohcnetwork/care_fe` at the pinned commit SHAs
+`CARE_BE_REF` / `CARE_FE_REF` and `docker build`s `care:clinic` / `care_fe:clinic` (needs
+Git). Reproducibility comes from those pinned commits. To ship a reproducible release,
+bump those commit pins. Setting `BUILD_FROM_SOURCE=0` switches to the opt-in **pull mode**,
+which pulls the prebuilt pinned images (`BACKEND_IMAGE`, `FRONTEND_IMAGE`) — no on-clinic
+build, no Git. See [configuration.md](configuration.md#versionsenv).
+
+> Our CI (`.github/workflows/stack-images.yml`) builds and publishes the clinic frontend
+> image that **pull mode**'s `FRONTEND_IMAGE` points at; the release workflow verifies the pins.

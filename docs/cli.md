@@ -24,17 +24,22 @@ care status
 
 | Command | What it does |
 |---|---|
-| `care setup` | One-time: generate a secret, clone + build the backend and frontend images, set up `care.local`. |
-| `care start` | Ensure images exist → `docker compose up -d` → run migrations → create the default `admin`. |
+| `care setup` | One-time: generate random secrets, **clone `care`/`care_fe` at the pinned commits and build both images locally** (or pull the pinned prebuilt images, with `BUILD_FROM_SOURCE=0`), best-effort set up `care.local`. |
+| `care start` | Ensure images exist → `docker compose up -d` → run migrations → create the `admin` user with the chosen password. |
 | `care stop` | Stop the containers. **All data is kept.** |
 | `care restart` | Restart the running containers. |
-| `care rebuild-backend` | Rebuild the backend image from new code, recreate the Django/celery services, migrate. |
-| `care rebuild-frontend` | Rebuild the frontend image (after editing `frontend.env`). |
+| `care rebuild-backend` | Rebuild the backend image from the pinned commit (or re-pull it, in pull mode), recreate the Django/celery services, migrate. |
+| `care rebuild-frontend` | Rebuild the frontend image from the pinned commit (or re-pull it, in pull mode) — run after editing `frontend.env`, which bakes in at build time. |
 | `care status` | Print each container's service + state. |
-| `care backup-now` | Write an immediate database dump into the backup folder. |
+| `care backup-now` | Write an immediate database dump **and** matching files archive into the backup folder. |
 | `care list-backups` | List the restorable points in the backup folder, newest first. |
-| `care restore <dump> [files.tar.gz]` | Restore a backup: drop + re-create the DB from `<dump>`, and (if a `files-*.tar.gz` is given, or auto-paired by timestamp) restore the uploaded files. **Replaces current data.** |
-| `care uninstall [--images] [--backups] --yes` | Remove everything: containers, network, **all data volumes**, the installed files, and the downloaded source. `--images` also removes the Docker images; `--backups` also deletes the backup folder. Requires `--yes`. |
+| `care restore <dump> [files.tar.gz]` | Restore a backup: verify the dump + take an automatic safety dump, then drop + re-create the DB from `<dump>`, and (if a `files-*.tar.gz` is given, or auto-paired by timestamp) restore the uploaded files. **Replaces current data.** |
+| `care uninstall [--images] [--backups] --yes` | Remove everything: containers, network, **all data volumes**, the installed files, and any downloaded source. **Refuses to run if Docker isn't running** (so it can't orphan the data volumes). `--images` also removes the Docker images; `--backups` also deletes the backup folder. Requires `--yes`. |
+| `care version` | Print the engine/app version. |
+
+> **Requires the `docker compose` (v2) plugin.** A daemon installed without it passes a
+> plain Docker check but fails every action, so run `docker compose version` to confirm
+> it's present before setup.
 
 ## Useful environment variables
 
@@ -42,14 +47,15 @@ care status
 |---|---|---|
 | `CARE_CLINIC_DIR` | `/srv/care-clinic` | Use a kit folder other than the current dir. |
 | `BACKUP_DIR` | `/mnt/usb/care-backups` | Where backups go (default `~/Desktop/care-db-backups`). |
-| `CARE_ADMIN_PASSWORD` | `s3cret` | Password for the first `admin` user (default `admin`). |
-| `CARE_NO_MDNS` | `1` | Skip the hostname rename (use the server IP instead). |
-| `CARE_BE_REF` / `CARE_FE_REF` | `v25.1.0` | Build a specific git ref instead of `develop`. |
+| `CARE_ADMIN_PASSWORD` | `s3cretpw!` | Password for the first `admin` user. **Required** — at least 8 characters, not `admin` (no blank default). |
+| `CARE_NO_MDNS` | `1` | Skip the (best-effort) hostname rename; use the server IP instead. |
+| `BUILD_FROM_SOURCE` | `0` | Override the default (`1` = build from source, needs Git). Set `0` to pull the prebuilt pinned images instead (Git-free). |
+| `CARE_BE_REF` / `CARE_FE_REF` | *(a commit SHA)* | The pinned commits the default build uses; override to build a specific commit. |
 
 Example — first run on a Linux server, backups to a USB drive:
 ```bash
 cd care-clinic
-BACKUP_DIR=/mnt/usb/care-backups CARE_ADMIN_PASSWORD=changeme care setup
+BACKUP_DIR=/mnt/usb/care-backups CARE_ADMIN_PASSWORD='a-strong-pw' care setup
 BACKUP_DIR=/mnt/usb/care-backups care start
 ```
 
@@ -67,9 +73,12 @@ care restore care-20260701-020000.dump # DB + same-timestamp files, if present
   dump. It stops the app services during the swap and restarts them after. Take a
   fresh `care backup-now` first if you're unsure.
 - `care uninstall` deletes the data volumes, so it **won't run without `--yes`** —
-  without it, it just prints what it would remove. Backups are kept unless you add
-  `--backups`. Run from the repo root, it cleans Docker + the clones but leaves the
-  source checkout itself in place. It does not rename the computer back.
+  without it, it just prints what it would remove. It also **refuses if Docker isn't
+  running** and **verifies the data volumes are actually gone** before deleting the
+  kit/config/backups, so it can't report success while leaving patient-data volumes
+  orphaned on disk. Backups are kept unless you add `--backups`. Run from the repo root,
+  it cleans Docker + the clones but leaves the source checkout itself in place. It does
+  not rename the computer back.
 - `care` never passes `-v` to `docker compose`, so **data volumes always survive**
   stop/start/rebuild. The only way to delete data is to remove the volumes yourself.
 - The CLI and the desktop app are interchangeable — you can set up with one and
