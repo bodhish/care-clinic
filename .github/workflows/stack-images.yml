@@ -1,0 +1,126 @@
+name: stack-images
+
+# Build & publish the clinic's pinned frontend image to GHCR so clinics PULL a
+# ready-made image instead of cloning + building care_fe on their own hardware
+# (slow, needs network, non-reproducible).
+#
+# Backend note: the backend image is consumed from upstream
+# (ghcr.io/ohcnetwork/care, pinned by digest in versions.env's BACKEND_IMAGE), so
+# it needs no build here — at most a mirror, which we skip. This workflow focuses
+# on the FRONTEND, which we must rebuild because care_fe bakes its API URL at
+# build time (see the build-context tweaks below).
+#
+# Triggers:
+#  - workflow_dispatch: rebuild on demand.
+#  - push to main touching versions.env: the pins changed, so republish.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ["versions.env"]
+
+permissions:
+  contents: read
+  packages: write # push to GHCR
+
+jobs:
+  frontend:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      # Load the pins from versions.env (a KEY=VALUE file at the repo root) into
+      # the job env. We only need the two frontend keys the engine introduces:
+      #   CARE_FE_REF      — care_fe git ref/SHA to build from
+      #   CLINIC_FE_IMAGE  — GHCR repo to publish to (ghcr.io/<owner>/care-clinic-fe)
+      # Read them defensively: fail with a clear message if either is missing so a
+      # half-populated versions.env doesn't silently publish a mistagged image.
+      - name: Load pins from versions.env
+        run: |
+          set -euo pipefail
+          # Pull each pin with a small grep helper: take the last matching
+          # KEY=VALUE line (ignoring comments/blanks) and strip the KEY= prefix.
+          # This avoids sourcing the whole file (versions.env holds values with
+          # shell-special chars like sha256:... and ["*"] that we don't want the
+          # shell to interpret).
+          read_pin() {
+            grep -E "^$1=" versions.env | tail -n1 | cut -d= -f2-
+          }
+          CARE_FE_REF="$(read_pin CARE_FE_REF)"
+          CLINIC_FE_IMAGE="$(read_pin CLINIC_FE_IMAGE)"
+          # Fail loudly if either pin is missing, so a half-populated versions.env
+          # can't silently publish a mistagged image.
+          : "${CARE_FE_REF:?CARE_FE_REF is not set in versions.env}"
+          : "${CLINIC_FE_IMAGE:?CLINIC_FE_IMAGE is not set in versions.env}"
+          {
+            echo "CARE_FE_REF=$CARE_FE_REF"
+            echo "CLINIC_FE_IMAGE=$CLINIC_FE_IMAGE"
+          } >> "$GITHUB_ENV"
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Shallow-clone care_fe at the pinned ref into ./care_fe.
+      - name: Clone care_fe at pinned ref
+        run: |
+          set -euo pipefail
+          git init care_fe
+          cd care_fe
+          git remote add origin https://github.com/ohcnetwork/care_fe
+          git fetch --depth 1 origin "$CARE_FE_REF"
+          git checkout FETCH_HEAD
+
+      # CRITICAL build-context tweaks (verified). care_fe reads its config at BUILD
+      # time from .env (there is no runtime config). Its committed .env bakes
+      # REACT_CARE_API_URL=https://careapi.ohc.network, which would hardwire every
+      # clinic to the public cloud API. To make ONE image serve BOTH
+      # http://care.local AND any http://<LAN-IP> we:
+      #
+      #  (a) DELETE the REACT_CARE_API_URL= line so it's unset. care_fe then falls
+      #      back to "" (same-origin, relative /api) for any origin not present in
+      #      REACT_CARE_URL_MAP — exactly what we want behind the Caddy reverse
+      #      proxy, where the app and its API share an origin.
+      #
+      #  (b) Add a .env.local (higher precedence) that:
+      #      - maps only http://care.local explicitly (others => same-origin ""),
+      #      - blanks REACT_RECAPTCHA_SITE_KEY so the offline-broken reCAPTCHA
+      #        widget is disabled,
+      #      - injects a crypto.randomUUID polyfill via REACT_INJECTED_HEAD.
+      #        care_fe calls crypto.randomUUID() (billing/dispensing flows), which
+      #        is undefined on plain-http, non-localhost origins (secure-context
+      #        only) — without this, those pages throw on a LAN IP.
+      - name: Patch care_fe build context
+        working-directory: care_fe
+        run: |
+          set -euo pipefail
+          # (a) strip the baked-in cloud API URL.
+          sed -i '/^REACT_CARE_API_URL=/d' .env
+          # (b) same-origin fallback + disabled reCAPTCHA + randomUUID polyfill.
+          cat > .env.local <<'EOF'
+          REACT_CARE_URL_MAP={"http://care.local":"http://care.local"}
+          REACT_RECAPTCHA_SITE_KEY=
+          REACT_INJECTED_HEAD=<script>if(!crypto.randomUUID){crypto.randomUUID=function(){return([1e7]+-1e3+-4e3+-8e3+-1e11).replace(/[018]/g,function(c){return(c^crypto.getRandomValues(new Uint8Array(1))[0]&15>>c/4).toString(16)})}}</script>
+          EOF
+
+      # Build and push. Tag with the exact ref (immutable, reproducible) and also
+      # :latest (what the clinic pulls by default). Emit the pushed digest so the
+      # published image is auditable from the run summary.
+      - name: Build and push frontend image
+        working-directory: care_fe
+        run: |
+          set -euo pipefail
+          docker build -t "$CLINIC_FE_IMAGE:$CARE_FE_REF" -t "$CLINIC_FE_IMAGE:latest" .
+          docker push "$CLINIC_FE_IMAGE:$CARE_FE_REF"
+          docker push "$CLINIC_FE_IMAGE:latest"
+          digest="$(docker inspect --format='{{index .RepoDigests 0}}' "$CLINIC_FE_IMAGE:$CARE_FE_REF")"
+          {
+            echo "### Published clinic frontend image"
+            echo ""
+            echo "- ref tag: \`$CLINIC_FE_IMAGE:$CARE_FE_REF\`"
+            echo "- latest:  \`$CLINIC_FE_IMAGE:latest\`"
+            echo "- digest:  \`$digest\`"
+          } >> "$GITHUB_STEP_SUMMARY"

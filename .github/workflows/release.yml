@@ -1,7 +1,16 @@
 name: release
 
-# Push a tag like v0.1.0 to build CARE Clinic installers for all three OSes and
-# attach them to a GitHub Release. (This dir must be its own git repo on GitHub.)
+# Push a tag like v0.3.0 to build CARE Clinic installers for all three OSes and
+# attach them to a single GitHub Release.
+#
+# Shape (see research notes in comments below):
+#   build (matrix macos/linux/windows)  → each uploads its packaged artifact
+#   release (needs: build)              → downloads all artifacts, writes
+#                                         SHA256SUMS.txt, creates ONE draft release
+#
+# `workflow_dispatch` is kept working for smoke-testing the build on demand. A
+# dispatch run has no tag, so version derivation falls back to a dev string and
+# the release-creation job is skipped (guarded on the tag ref).
 on:
   push:
     tags: ["v*"]
@@ -16,49 +25,162 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # macOS: universal binary so one .app runs on Intel + Apple Silicon.
           - { os: macos-latest, platform: "darwin/universal", name: macos }
-          - { os: ubuntu-22.04, platform: "linux/amd64", name: linux }
+          # Linux: ubuntu-24.04. ubuntu-22.04 begins deprecation ~2026-09-17, and
+          # 24.04 ships ONLY libwebkit2gtk-4.1-dev (no 4.0), so we build with the
+          # `webkit2_41` cgo tag (supported since Wails v2.12.0).
+          - { os: ubuntu-24.04, platform: "linux/amd64", name: linux }
           - { os: windows-latest, platform: "windows/amd64", name: windows }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 
+      # Track the Go toolchain declared in app/go.mod (currently 1.26) instead of
+      # a hardcoded version so setup-go and go.mod can never drift apart.
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.23"
+          go-version-file: app/go.mod
 
       - uses: actions/setup-node@v4
         with:
           node-version: 20
 
       - name: Install Linux build deps
-        if: matrix.os == 'ubuntu-22.04'
+        if: matrix.name == 'linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.0-dev
+          # 24.04 provides webkit2gtk 4.1 only; pair with the webkit2_41 build tag.
+          sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev
 
+      - name: Install NSIS (Windows installer toolchain)
+        if: matrix.name == 'windows'
+        # `wails build -nsis` shells out to makensis; windows-latest doesn't ship it.
+        run: choco install nsis -y
+
+      # Pin the Wails CLI to the exact version required by app/go.mod
+      # (github.com/wailsapp/wails/v2 v2.12.0). Never use @latest in release CI —
+      # the CLI version must track the library version for reproducible builds.
       - name: Install Wails
-        run: go install github.com/wailsapp/wails/v2/cmd/wails@latest
+        run: go install github.com/wailsapp/wails/v2/cmd/wails@v2.12.0
+
+      # Version identity: app/wails.json hardcodes 0.1.0, which is useless for
+      # release naming. Derive the real version from the pushed tag (e.g. the
+      # v0.3.0 tag → 0.3.0) and inject it into the binary via ldflags. The Go
+      # `main` package is expected to declare `var version = "dev"`, overridden by
+      # -X main.version=<VERSION>. On workflow_dispatch (no tag) fall back to a
+      # dev string so the build still succeeds.
+      - name: Derive version
+        id: version
+        shell: bash
+        run: |
+          ref="${{ github.ref_name }}"
+          if [[ "${{ github.ref_type }}" == "tag" && "$ref" == v* ]]; then
+            version="${ref#v}"          # v0.3.0 -> 0.3.0
+          else
+            version="0.0.0-dev.${GITHUB_SHA::7}"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Building version: $version"
 
       - name: Build
         working-directory: app
-        run: wails build -platform ${{ matrix.platform }} -clean
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          # Linux needs the webkit2_41 tag (4.1 headers); the other platforms don't.
+          tags=()
+          if [[ "${{ matrix.name }}" == "linux" ]]; then
+            tags=(-tags webkit2_41)
+          fi
+          # Windows: -nsis produces a proper installer (Start-menu shortcut,
+          # uninstaller, WebView2 bootstrapper) instead of a bare .exe.
+          nsis=()
+          if [[ "${{ matrix.name }}" == "windows" ]]; then
+            nsis=(-nsis)
+          fi
+          wails build \
+            -platform ${{ matrix.platform }} \
+            -clean \
+            "${tags[@]}" \
+            "${nsis[@]}" \
+            -ldflags "-X main.version=${VERSION}"
 
       - name: Package artifact
         working-directory: app/build/bin
         shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
           case "${{ matrix.name }}" in
-            macos)   zip -ry "CARE-Clinic-macos.zip" *.app ;;
-            windows) 7z a "CARE-Clinic-windows.zip" *.exe ;;
-            linux)   tar -czf "CARE-Clinic-linux.tar.gz" "CARE Clinic" ;;
+            macos)
+              zip -ry "CARE-Clinic-${VERSION}-macos.zip" *.app ;;
+            windows)
+              # The NSIS installer lands as app/build/bin/*-installer.exe.
+              # NOTE: this installer is UNSIGNED. Windows SmartScreen shows a
+              # warning ("More info -> Run anyway"); machines with Smart App
+              # Control enabled will refuse to run it. Code signing via
+              # SignPath Foundation or Azure Trusted Signing is the documented
+              # next step (would consume a cert secret in this job).
+              mv *-installer.exe "CARE-Clinic-${VERSION}-windows-installer.exe" ;;
+            linux)
+              tar -czf "CARE-Clinic-${VERSION}-linux.tar.gz" "CARE Clinic" ;;
           esac
 
-      - name: Attach to release
+      # Upload each OS artifact instead of creating a release here. A separate
+      # job assembles them into ONE release — three matrix jobs each calling
+      # action-gh-release with draft:true would race and create duplicate drafts.
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CARE-Clinic-${{ matrix.name }}
+          path: |
+            app/build/bin/CARE-Clinic-*.zip
+            app/build/bin/CARE-Clinic-*.tar.gz
+            app/build/bin/CARE-Clinic-*-installer.exe
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    # Only cut a release for an actual version tag. workflow_dispatch (no tag)
+    # still exercises the build matrix above but stops here.
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          # Merge every matrix job's artifact into one flat directory.
+          path: dist
+          merge-multiple: true
+
+      # Single source of integrity for the whole release. Clinics on slow/mirrored
+      # links can verify a download with `sha256sum -c SHA256SUMS.txt`.
+      - name: Generate SHA256SUMS.txt
+        working-directory: dist
+        run: |
+          sha256sum CARE-Clinic-* > SHA256SUMS.txt
+          echo "### Checksums" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          cat SHA256SUMS.txt >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Create draft release
         uses: softprops/action-gh-release@v2
         with:
           draft: true
           name: "CARE Clinic ${{ github.ref_name }}"
+          # NOTE ON SIGNING (both left unsigned for now):
+          #  - Windows: unsigned installer -> SmartScreen "More info -> Run anyway".
+          #    Future: SignPath Foundation / Azure Trusted Signing.
+          #  - macOS: unsigned & un-notarized. macOS 15 removed the right-click ->
+          #    Open Gatekeeper bypass, so users must clear the quarantine manually.
+          #    Future: Developer ID signing + `notarytool submit --wait` + `stapler
+          #    staple`, wired via secrets (MACOS_CERT_P12, MACOS_CERT_PASSWORD,
+          #    APPLE_API_KEY, APPLE_API_KEY_ID, APPLE_API_ISSUER).
           files: |
-            app/build/bin/CARE-Clinic-*.zip
-            app/build/bin/CARE-Clinic-*.tar.gz
+            dist/CARE-Clinic-*
+            dist/SHA256SUMS.txt

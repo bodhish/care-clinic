@@ -1,0 +1,100 @@
+name: ci
+
+# Fast feedback on every PR and every push to main: the Go engine must compile
+# and pass tests on all three OSes (it has many runtime.GOOS branches), the
+# frontend must type-check, and the deployment kit's compose file must be valid.
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+# Cancel superseded runs on the same ref (e.g. rapid pushes to a PR branch).
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  go:
+    # The engine (internal/care) branches heavily on runtime.GOOS, so it must
+    # build and test on every target OS, not just Linux.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v4
+
+      # Track the toolchain in app/go.mod so CI and go.mod never drift.
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: app/go.mod
+
+      # Scope vet/test to the engine + CLI packages (internal/..., cmd/...) and
+      # deliberately EXCLUDE the Wails `main` package. main imports GTK/WebKit via
+      # cgo on Linux; testing it would force us to apt-get libgtk here. The engine
+      # is the code with real logic and tests, so this covers what matters without
+      # the GTK toolchain.
+      - name: go vet
+        run: go vet ./internal/... ./cmd/...
+
+      - name: go test
+        run: go test ./internal/... ./cmd/...
+
+      - name: gofmt check
+        # gofmt over the whole module (fast, no compile). Fails if anything is
+        # unformatted. Runs on Linux/macOS only — bash `$(...)` and the `-z` test
+        # aren't PowerShell, and formatting is OS-independent so one check is enough.
+        if: runner.os != 'Windows'
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "These files are not gofmt-clean:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+  frontend:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: app/frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: app/frontend/package-lock.json
+      - run: npm ci
+      # Type-check only; the release workflow does the real production build.
+      - run: npx tsc --noEmit
+
+  compose:
+    # Validate the deployment kit that ships to clinics. The compose file + its
+    # *.env files live at the repo root, so run from there.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate docker-compose.yml
+        # `docker compose config -q` parses and interpolates without starting
+        # anything. Every ${VAR} in the compose file already has a :-default, and
+        # the db healthcheck references $POSTGRES_USER/$POSTGRES_DB — export
+        # harmless values so the interpolation is warning-free (config passes
+        # either way, but a clean log is nicer).
+        env:
+          POSTGRES_USER: care
+          POSTGRES_DB: care
+        run: docker compose config -q
+
+  shellcheck:
+    # The two shell scripts run inside Linux containers (see .gitattributes) and
+    # are easy to break silently — lint them.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: shellcheck
+        run: shellcheck scripts/backup.sh minio/entrypoint.sh
